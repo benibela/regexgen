@@ -1,3 +1,6 @@
+/* Reverse regular expression engine that calculates strings matching a given regex.
+   See below "RegEx-Solution-Generator\n" for the help or call it with --help.
+*/
 #include <QTextStream>
 #include <QString>
 #include <QStringList>
@@ -6,13 +9,14 @@
 #include <QTextCodec>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 
 #define likely(x)       __builtin_expect(!!(x), 1)
 #define unlikely(x)     __builtin_expect(!!(x), 0)
 
 
 QMap<QChar, QString> characterClasses;
-QString ALL_CHARACTERS = "0-9A-Za-z_+-*/=<>()[]{}!.,;:$%\"'#~";
+QString ALL_CHARACTERS = "0-9A-Za-z_+-*/=<>()[]{}!.,;:$%\"'#~&\\\\|@^?";
 bool printProgress = false;
 
 struct CharBlock {
@@ -35,7 +39,7 @@ struct CharBlock {
 #define BlockStringList QList< BlockString >
 
 int randUntil(int until){
-	return random() % until;
+	return rand() % until;
 }
 
 char charConv(const QChar& c){
@@ -208,15 +212,24 @@ BlockString purifyBacktracking(const BlockString& strin){
 	return str;
 }
 
+int64_t countPossibilities(const QList<CharBlock>& blocks) {
+	int64_t totalPos = 1;
+	foreach (const CharBlock& b, blocks)
+		if (b.type == CharBlock::CBT_CHOOSE){
+			totalPos = totalPos * b.slowData.length();
+		}
+	return totalPos;
+}
+
 //takes a simplified like (\[.*\]|.)* and prints all possibilities to choose characters in the character sets
 //(this will generate thousand-millions of equal-length words)
-void printPossibilities(QList<CharBlock>& blocks, bool randomized, int maxLines){
+void printPossibilities(QList<CharBlock>& blocks, bool randomized, int maxLines, int64_t startTotalPos, int64_t combinedTotalPos){
 	char word[blocks.length()+1];
 	CharBlock vars[blocks.size()+1];
 	CharBlock bts[blocks.size()+1];
 	int actualBlockCount = 0;
 	int actualBackTrackCount = 0;
-	long int totalPos = 1;
+	int64_t totalPos = 1;
 	for (int i=0;i<blocks.size();i++){
 		blocks[i].pos = i;
 		switch (blocks[i].type){
@@ -248,10 +261,14 @@ void printPossibilities(QList<CharBlock>& blocks, bool randomized, int maxLines)
 	}
 
 	if (maxLines > 0) totalPos = maxLines;
-	int progressNext = printProgress?totalPos / 10:totalPos;
+	long int progressNext = printProgress?totalPos / 10:totalPos;
 
 	if (!randomized) {
-		int r = 0;
+		long int r = 0;
+		if (printProgress)
+			fprintf(stderr, "      Progress: %li/%li (%i%%)    %li/%li (%i%%)\n", 
+			        r, totalPos, ((long int)(r)*100)/totalPos, 
+			        startTotalPos, combinedTotalPos, ((int64_t)(r + startTotalPos)*100)/combinedTotalPos);
 		while (true) {
 			int i=0;
 			for (;i<actualBlockCount && vars[i].choosen == vars[i].len;  i++) {
@@ -267,7 +284,9 @@ void printPossibilities(QList<CharBlock>& blocks, bool randomized, int maxLines)
 				r++;
 				if (unlikely(r>=progressNext)) {
 					if (printProgress) {
-						fprintf(stderr, "      Progress: %i/%li (%i%%)\n", r, totalPos, ((long int)(r)*100)/totalPos);
+						fprintf(stderr, "      Progress: %li/%li (%i%%)  %li/%li (%i%%)\n", 
+						        r, totalPos, ((long int)(r)*100)/totalPos, 
+						        r + startTotalPos, combinedTotalPos, ((int64_t)(r + startTotalPos)*100)/combinedTotalPos);
 						progressNext = qMin(totalPos, progressNext + totalPos/10);
 					}
 					if (maxLines > 0 && r>=maxLines) break;
@@ -291,7 +310,7 @@ void printPossibilities(QList<CharBlock>& blocks, bool randomized, int maxLines)
 	}
 }
 
-void printExpanded(const BlockString& bs) {
+void printExpanded(const BlockString& bs, FILE* out = stdout) {
 	bool bt = false;
 	foreach (const CharBlock& cb, bs)
 		if (cb.type == CharBlock::CBT_BACKTRACK)
@@ -300,14 +319,14 @@ void printExpanded(const BlockString& bs) {
 	const char * bc = bt?")":"";
 	foreach (const CharBlock& cb, bs)
 		if (cb.type == CharBlock::CBT_FIXED)
-			printf("%s%c%s", bo, cb.slowData[0], bc);
+			fprintf(out,"%s%c%s", bo, cb.slowData[0], bc);
 		else if (cb.type == CharBlock::CBT_CHOOSE)
-			printf("%s[%s]%s", bo, qPrintable(QString(cb.slowData).replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]")), bc);
+			fprintf(out,"%s[%s]%s", bo, qPrintable(QString(cb.slowData).replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]")), bc);
 		else if (cb.type == CharBlock::CBT_BACKTRACK)
-			printf("%s\\%i%s", bo, cb.backtrack+1, bc);
+			fprintf(out,"%s\\%i%s", bo, cb.backtrack+1, bc);
 		else
 			continue;
-	printf("\n");
+	fprintf(out,"\n");
 }
 
 //expands a simplified [...] range to a list of all character matched by it
@@ -438,7 +457,8 @@ int main(int argc, char* argv[])
 	int INFINITY_STAR = 5;
 
 	bool expandOnly = false;
-	int maxExpandLines = -1;
+	int maxExpandLines = -1, maxLength = 0;
+	bool truncateLonger = false;
 	bool chooseRandomized = false;
 
 	//character classes
@@ -464,6 +484,7 @@ int main(int argc, char* argv[])
 	escapes.insert('?', "?");
 	escapes.insert('.', ".");
 	escapes.insert('$', "$");
+	escapes.insert('^', "^");
 	escapes.insert('.', ".");
 	escapes.insert('|', "|");
 	escapes.insert('n', "\n");
@@ -500,6 +521,8 @@ int main(int argc, char* argv[])
 		else if (arg=="-choose-randomized") chooseRandomized = true;
 		else if (arg=="-max-expand-lines") maxExpandLines=QString(argv[++i]).toInt();
 		else if (arg=="-progress") printProgress = true;
+		else if (arg=="-max-length") maxLength = QString(argv[++i]).toInt();
+		else if (arg=="-max-length-action") truncateLonger = QString(argv[++i]).toLower() == "truncate";
 		else  {
 			printf("RegEx-Solution-Generator\n");
 			printf("This program generates to a list of simple regexs all strings matching these regex\n");
@@ -510,12 +533,12 @@ int main(int argc, char* argv[])
 			printf("  +     equivalent to {1,INF} = {1,5}\n");
 			printf("  *     equivalent to {0,INF} = {1,5}\n");
 			printf("  .     equivalent to [ALL] = [0-9A-Za-z_+-...]\n");
+			printf("  \\x    escaped x (e.g. \\$) or character class (e.g. \\d) \n");
 			printf("  \\i    backtrack to match i\n");
 			printf("  (?i)  Active case insensitiveness\n");
 			printf("  (?-i) Disable case insensitiveness\n");
 			printf("INF is defined as 5, because no program can generate an infinite number of strings.\n");
 			printf("(actually it could print an infinite number of strings to stdout, but quantifiers are expanded before printing in the current implementation)\n");
-			printf("^ and $ are ignored within the regex, but removed from start and end.\n");
 			printf("If you use nested optional brackets like (()?)? you may get duplicated strings.\n");
 			printf("Program options:\n");
 			printf("  --inf \"replacement of infinity\"\n");
@@ -526,6 +549,9 @@ int main(int argc, char* argv[])
 			printf("  --choose-randomized\tDon't print all possible matches in a systematic way, but choose random ones\n");
 			printf("  --max-expand-lines \"max matches printed foreach charset regex\"\n");
 			printf("  --progress\tPrint progress to stderr\n");
+			printf("  --max-length \"characters\"\tMaximal length\n");
+			printf("  --max-length-action \"ignore|truncate\"\tIgnore (def) or truncate longer words\n");
+
 			return 0;
 		}
 	}
@@ -553,8 +579,6 @@ int main(int argc, char* argv[])
 		//printf("%i:",cur.length());
 		//for (int i=0;i<cur.length();i++)
 		//	printf("%u-", (256+charConv(cur[i])*1) % 256);
-		if (cur.startsWith("^")) cur = cur.mid(1);
-		if (cur.endsWith("$")) cur = cur.left(cur.size()-1);
 
 		bool merged = true;
 		bool caseInsensitive = false;
@@ -574,6 +598,7 @@ int main(int argc, char* argv[])
 
 		for (int i=0;i<cur.length();i++){
 			switch (cur[i].toAscii()) {
+			case '^': case '$': break; //ignore start/end marker. (we always assume that they are there anyways)
 			case '[':{
 				if (!merged) multiplyLists(lists);
 
@@ -713,14 +738,29 @@ int main(int argc, char* argv[])
 
 		concatLists(lists,merged);
 
+		QList<BlockString> rbs;
+		int64_t totalPos = 0, curPos = 0;
 		for (int i=0;i<lists.first().length();i++) {
 			BlockString bs = purifyBacktracking(lists.first()[i]);
+			if (maxLength > 0 && bs.size() > maxLength) {
+				if (!truncateLonger) continue;
+				else bs.erase(bs.begin() + maxLength, bs.end());
+			}
+			rbs << bs;
+			totalPos += countPossibilities(bs);
+		}
+		for (int i=0;i<rbs.size();i++) {
+			BlockString& bs = rbs[i];
 			if (!expandOnly) {
-				if (printProgress) fprintf(stderr, "    Printing subregex %i/%i of %i:%s\n",  i+1, lists.first().length(), loopCount, qPrintable(cur));
-				printPossibilities(bs,chooseRandomized,maxExpandLines);
+				if (printProgress) {
+					fprintf(stderr, "    Printing subregex %i/%i of %i:%s\n",  i+1, lists.first().length(), loopCount, qPrintable(cur), curPos, totalPos);
+					printExpanded(bs,stderr);
+				}
+				printPossibilities(bs,chooseRandomized,maxExpandLines,curPos, totalPos);
 			} else {
 				printExpanded(bs);
 			}
+			curPos += countPossibilities(bs);
 		}
 		Q_ASSERT(lists.size()==1);
 	}
