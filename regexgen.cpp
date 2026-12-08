@@ -1,29 +1,31 @@
 /* Reverse regular expression engine that calculates strings matching a given regex.
    See below "RegEx-Solution-Generator\n" for the help or call it with --help.
 */
-#include <QTextStream>
-#include <QString>
-#include <QStringList>
-#include <QMap>
-#include <QVector>
-#include <QTextCodec>
-#include <stdio.h>
-#include <stdlib.h>
-#include <math.h>
+#include <iostream>
+#include <string>
+#include <vector>
+#include <map>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cctype>
+#include <cassert>
+using namespace std;
 
 #define likely(x)       __builtin_expect(!!(x), 1)
 #define unlikely(x)     __builtin_expect(!!(x), 0)
 
 
-QMap<QChar, QString> characterClasses;
-QString ALL_CHARACTERS = "0-9A-Za-z_+-*/=<>()[]{}!.,;:$%\"'#~&\\\\|@^?";
+map<char, string> characterClasses;
+string ALL_CHARACTERS = "0-9A-Za-z_+-*/=<>()[]{}!.,;:$%\"'#~&\\\\|@^?";
 bool printProgress = false;
 
+enum BlockType {CBT_FIXED, CBT_CHOOSE, CBT_BACKTRACK_START, CBT_BACKTRACK_END, CBT_BACKTRACK};
 struct CharBlock {
 	//set on init
-	enum Type {CBT_FIXED, CBT_CHOOSE, CBT_BACKTRACK_START, CBT_BACKTRACK_END, CBT_BACKTRACK};
-	Type type;
-	QByteArray slowData;
+	BlockType type;
+	string slowData;
 	int backtrack;
 
 	//set when evaluating
@@ -33,17 +35,54 @@ struct CharBlock {
 	int pos;
 
 };
-//typedef QList<CharBlock> BlockString;
-//typedef QList<BlockString> BlockStringList;
-#define BlockString QList< CharBlock >
-#define BlockStringList QList< BlockString >
+using BlockString = vector<CharBlock>;
+using BlockStringList = vector<BlockString>;
+
+//================Generic helpers================
+//true if v contains x
+template<class T> bool contains(const vector<T>& v, const T& x) { return find(v.begin(), v.end(), x) != v.end(); }
+//true if s contains c
+inline bool contains(const string& s, char c) { return s.find(c) != string::npos; }
+//true if m has the key k
+template<class K, class V> bool contains(const map<K, V>& m, const K& k) { return m.count(k) > 0; }
+//value of key k in m, or a default-constructed value if k is missing (like QMap::value)
+template<class M, class K>
+typename M::mapped_type mapGetOrDefault(const M& m, const K& k) {
+	auto it = m.find(k);
+	return it != m.end() ? it->second : typename M::mapped_type();
+}
+//removes and returns the last element
+template<class T> T takeLast(vector<T>& v) {
+	T r = move(v.back());
+	v.pop_back();
+	return r;
+}
+//removes the element at index i
+template<class T> inline void removeAt(vector<T>& v, int i) { v.erase(v.begin() + i); }
+//appends all elements of src to dst
+template<class T> inline void appendAll(vector<T>& dst, const vector<T>& src) { dst.insert(dst.end(), src.begin(), src.end()); }
+//a followed by b
+template<class T>
+vector<T> concat(const vector<T>& a, const vector<T>& b) {
+	vector<T> r;
+	r.reserve(a.size() + b.size());
+	appendAll(r, a);
+	appendAll(r, b);
+	return r;
+}
+//splits s at every sep (like QString::split, "" gives {""})
+vector<string> split(const string& s, char sep) {
+	vector<string> r{""};
+	for (char c: s)
+		if (c == sep) r.push_back("");
+		else r.back() += c;
+	return r;
+}
+
+//================Program================
 
 int randUntil(int until){
 	return rand() % until;
-}
-
-char charConv(const QChar& c){
-	return c.toAscii();
 }
 
 int hexToInt(const char c){
@@ -52,112 +91,111 @@ int hexToInt(const char c){
   if (c >= 'A' && c <= 'F') return 10 + c - 'A';
   throw "invalid character";
 }
-unsigned char hexCharacter(const QChar& c1, const QChar& c2){
-fprintf(stderr, qPrintable(QString(">%1,%2<\n").arg(c1).arg(c2)));
-	return (hexToInt(c1.toLatin1()) << 4) + hexToInt(c2.toLatin1());
+char hexCharacter(char c1, char c2){
+cerr << ">" << c1 << "," << c2 << "<\n";
+	return (hexToInt(c1) << 4) + hexToInt(c2);
 }
 
-void removePoint(int pos, QList<int>& points){
-	for (int i = 0; i < points.size(); i++)
-		if (points[i] > pos)
-			points[i]--;
+//true for the blocks marking start or end of a bracket
+inline bool isBracket(const CharBlock& b) { return b.type == CBT_BACKTRACK_START || b.type == CBT_BACKTRACK_END; }
+
+//shift the start/end points after pos, after one block at pos was removed
+void removePoint(int pos, vector<int>& starts, vector<int>& ends){
+	for (vector<int>* points: {&starts, &ends})
+		for (int& p: *points)
+			if (p > pos)
+				p--;
 }
-void insertPoint(int pos, int len, QList<int>& points){
+//shift the start/end points after pos, after len blocks were inserted at pos
+void insertPoint(int pos, int len, vector<int>& starts, vector<int>& ends){
 	if (len == 0) return;
-	for (int i = 0; i < points.size(); i++)
-		if (points[i] > pos)
-			points[i]+=len;
+	for (vector<int>* points: {&starts, &ends})
+		for (int& p: *points)
+			if (p > pos)
+				p+=len;
+}
+//remove the block at pos and update the start/end points
+void removeBlock(BlockString& str, int pos, vector<int>& starts, vector<int>& ends){
+	removePoint(pos, starts, ends);
+	removeAt(str, pos);
 }
 
 //Replace all backtrack references to bracket pairs by references to one certain character
 BlockString purifyBacktracking(const BlockString& strin){
 	//--Remove all ids of brackets not referenced by references--
 	BlockString str = strin;
-	QList<int> accessedMatches;
+	vector<int> accessedMatches;
 	for (int i=str.size()-1;i >= 0;i--)
-		if (str[i].type == CharBlock::CBT_BACKTRACK && !accessedMatches.contains(str[i].backtrack))
-			accessedMatches << str[i].backtrack;
-	if (accessedMatches.isEmpty()) {
+		if (str[i].type == CBT_BACKTRACK && !contains(accessedMatches, str[i].backtrack))
+			accessedMatches.push_back(str[i].backtrack);
+	if (accessedMatches.empty()) {
 		for (int i=str.size()-1;i >= 0;i--)
-			if (str[i].type == CharBlock::CBT_BACKTRACK_START || str[i].type == CharBlock::CBT_BACKTRACK_END)
-				str.removeAt(i);
+			if (isBracket(str[i]))
+				removeAt(str, i);
 		return str; //optimized case, no back tracking used
 	}
 	for (int i=str.size()-1;i>=0;i--)
-		if (str[i].type == CharBlock::CBT_BACKTRACK_START || str[i].type == CharBlock::CBT_BACKTRACK_END)
-			if (!accessedMatches.contains( str[i].backtrack ) )
-				str.removeAt(i);
+		if (isBracket(str[i]) && !contains(accessedMatches, str[i].backtrack))
+			removeAt(str, i);
 	//--map remaining ids to [0,n]--
-	QMap<int, int> btMap;
-	foreach (int i, accessedMatches)
-		btMap.insert(i, btMap.size());
+	map<int, int> btMap;
+	for (int i: accessedMatches)
+		btMap.insert({i, (int)btMap.size()});
 	//--calculate string intervals--
-	QList<int> btStart, btEnd;
-	for (int i=0;i<accessedMatches.size();i++) btStart << -1;
-	for (int i=0;i<accessedMatches.size();i++) btEnd << -1;
+	vector<int> btStart(accessedMatches.size(), -1), btEnd(accessedMatches.size(), -1);
 	for (int i=str.size()-1;i>=0;i--)
-		if (str[i].type == CharBlock::CBT_BACKTRACK_START || str[i].type == CharBlock::CBT_BACKTRACK_END) {
-			int rid = btMap.value(str[i].backtrack);			
-			if (str[i].type == CharBlock::CBT_BACKTRACK_START && btStart[rid] == -1 )
+		if (isBracket(str[i])) {
+			int rid = mapGetOrDefault(btMap, str[i].backtrack);
+			if (str[i].type == CBT_BACKTRACK_START && btStart[rid] == -1 )
 				btStart[rid] = i;
 			else if (btEnd[rid] == -1)
 				btEnd[rid] = i;
 		}
 
-	if (btStart.contains(-1)) throw "invalid backtrack index (match bracket not opened)";
-	if (btStart.contains(-1)) throw "invalid backtrack index (match bracket not closed)";
+	if (contains(btStart, -1)) throw "invalid backtrack index (match bracket not opened)";
+	if (contains(btStart, -1)) throw "invalid backtrack index (match bracket not closed)";
 	//remove now useless bracket-ids
 	for (int i=str.size()-1;i>=0;i--)
-		if (str[i].type == CharBlock::CBT_BACKTRACK_START || str[i].type == CharBlock::CBT_BACKTRACK_END) {
-			removePoint(i, btStart);
-			removePoint(i, btEnd);
-			str.removeAt(i);
-		}
+		if (isBracket(str[i]))
+			removeBlock(str, i, btStart, btEnd);
 	//--expand all \i backtrack references to the size of the i-th match--
 	//remap
-	for (int i=0;i<str.size();i++)
-		if (str[i].type == CharBlock::CBT_BACKTRACK)
-			str[i].backtrack = btMap.value(str[i].backtrack);
-	QVector<bool> done;
-	done.resize(accessedMatches.size());
+	for (CharBlock& b: str)
+		if (b.type == CBT_BACKTRACK)
+			b.backtrack = mapGetOrDefault(btMap, b.backtrack);
+	vector<bool> done(accessedMatches.size());
 	//topological sort
 	//if a bracket referenced by a backtracking reference contains another reference, latter reference must be expaned first
-	for (int i=0;i<accessedMatches.size();i++) {
+	for (int i=0;i<(int)accessedMatches.size();i++) {
 		if (done[i]) continue;
-		QList<int> stack;
-		QList<int> processing;
-		stack.append(i);
-		while (!stack.isEmpty()) {
-			int c = stack.last();
+		vector<int> stack{i};
+		vector<int> processing;
+		while (!stack.empty()) {
+			int c = stack.back();
 			done[c] = true;
-			processing << c;
-			QList<int> higherPrio;
+			processing.push_back(c);
+			vector<int> higherPrio;
 			for (int j=btStart[c]; j < btEnd[c]; j++)
-				if (str[j].type == CharBlock::CBT_BACKTRACK && str[j].backtrack >= 0)
-					if (!higherPrio.contains(str[j].backtrack) && !done[str[j].backtrack]) {
-						if (processing.contains(str[j].backtrack)) throw "Recursive backtrack reference";
-						higherPrio << str[j].backtrack;
+				if (str[j].type == CBT_BACKTRACK && str[j].backtrack >= 0)
+					if (!contains(higherPrio, str[j].backtrack) && !done[str[j].backtrack]) {
+						if (contains(processing, str[j].backtrack)) throw "Recursive backtrack reference";
+						higherPrio.push_back(str[j].backtrack);
 					}
-			if (!higherPrio.isEmpty()) {
-				foreach (int j, higherPrio) {
-					stack << j;
-				}
+			if (!higherPrio.empty()) {
+				for (int j: higherPrio) stack.push_back(j); //appendAll here triggers a false GCC 13 -Wstringop-overflow warning
 			} else {
-				stack.removeLast();
-				processing.removeLast();
+				stack.pop_back();
+				processing.pop_back();
 				//copy reference until we have one reference per character
 				for (int j=btEnd[c]-1; j >= btStart[c]; j--){
-					if (str[j].type == CharBlock::CBT_BACKTRACK && str[j].backtrack >= 0) {
+					if (str[j].type == CBT_BACKTRACK && str[j].backtrack >= 0) {
 						int l = btEnd[str[j].backtrack] - btStart[str[j].backtrack];
 						if (l==0) {
-							removePoint(i, btStart);
-							removePoint(i, btEnd);
-							str.removeAt(i);
+							removeBlock(str, i, btStart, btEnd);
 						} else {
-							insertPoint(j, l-1, btStart);
-							insertPoint(j, l-1, btEnd);
+							insertPoint(j, l-1, btStart, btEnd);
 							str[j].backtrack = - str[j].backtrack - 1; //invert backtrack id to mark processed references
-							for (int k=1;k<l;k++) str.insert(j, str[j]);
+							str.insert(str.begin() + j, l-1, CharBlock(str[j]));
 						}
 					}
 				}
@@ -166,109 +204,108 @@ BlockString purifyBacktracking(const BlockString& strin){
 	}
 
 	//copy reference until we have one reference per character (for references not in brackets)
-	for (int j=str.length()-1; j >= 0; j--){
-		if (str[j].type == CharBlock::CBT_BACKTRACK && str[j].backtrack >= 0) {
+	for (int j=str.size()-1; j >= 0; j--){
+		if (str[j].type == CBT_BACKTRACK && str[j].backtrack >= 0) {
 			int l = btEnd[str[j].backtrack] - btStart[str[j].backtrack];
 			if (l==0) {
-				removePoint(j, btStart);
-				removePoint(j, btEnd);
-				str.removeAt(j);
+				removeBlock(str, j, btStart, btEnd);
 			} else {
-				insertPoint(j, l-1, btStart);
-				insertPoint(j, l-1, btEnd);
+				insertPoint(j, l-1, btStart, btEnd);
 				str[j].backtrack = - str[j].backtrack - 1; //invert backtrack id to mark processed references
-				for (int k=1;k<l;k++) str.insert(j, str[j]);
+				str.insert(str.begin() + j, l-1, CharBlock(str[j]));
 			}
 		}
 	}
 
 
 	//now all backtrack references have the right length => replace backtrack by character index
-	for (int i=0; i<str.length(); i++)
-		if (str[i].type == CharBlock::CBT_BACKTRACK) {
-			Q_ASSERT(str[i].backtrack < 0); //already processed
+	for (int i=0; i<(int)str.size(); i++)
+		if (str[i].type == CBT_BACKTRACK) {
+			assert(str[i].backtrack < 0); //already processed
 			int bt = -str[i].backtrack - 1;
 			int l = btEnd[bt] - btStart[bt];
 			for (int j=0;j<l;j++, i++) {
-				Q_ASSERT(-str[i].backtrack - 1 == bt);
+				assert(-str[i].backtrack - 1 == bt);
 				str[i].backtrack = btStart[bt]+j;
 			}
 			i--;
 		}
 
 	//remove reference chains
-	for (int i=0; i<str.length(); i++)
-		if (str[i].type == CharBlock::CBT_BACKTRACK) {
-			QList<int> cycleKill;
-			int j = str[i].backtrack;
-			while (str[j].type == CharBlock::CBT_BACKTRACK) {
-				Q_ASSERT(!cycleKill.contains(j));
-				cycleKill << j;
+	for (CharBlock& b: str)
+		if (b.type == CBT_BACKTRACK) {
+			vector<int> cycleKill;
+			int j = b.backtrack;
+			while (str[j].type == CBT_BACKTRACK) {
+				assert(!contains(cycleKill, j));
+				cycleKill.push_back(j);
 				j = str[j].backtrack;
 			}
-			str[i].backtrack = j;
+			b.backtrack = j;
 		}
 
 	return str;
 }
 
-int64_t countPossibilities(const QList<CharBlock>& blocks) {
+int64_t countPossibilities(const BlockString& blocks) {
 	int64_t totalPos = 1;
-	foreach (const CharBlock& b, blocks)
-		if (b.type == CharBlock::CBT_CHOOSE){
-			totalPos = totalPos * b.slowData.length();
-		}
+	for (const CharBlock& b: blocks)
+		if (b.type == CBT_CHOOSE)
+			totalPos = totalPos * b.slowData.size();
 	return totalPos;
 }
 
 //takes a simplified like (\[.*\]|.)* and prints all possibilities to choose characters in the character sets
 //(this will generate thousand-millions of equal-length words)
-void printPossibilities(QList<CharBlock>& blocks, bool randomized, int maxLines, int64_t startTotalPos, int64_t combinedTotalPos){
-	char word[blocks.length()+1];
-	CharBlock vars[blocks.size()+1];
-	CharBlock bts[blocks.size()+1];
+void printPossibilities(BlockString& blocks, bool randomized, int maxLines, int64_t startTotalPos, int64_t combinedTotalPos){
+	vector<char> word(blocks.size()+1);
+	vector<CharBlock> vars(blocks.size()+1);
+	vector<CharBlock> bts(blocks.size()+1);
 	int actualBlockCount = 0;
 	int actualBackTrackCount = 0;
 	int64_t totalPos = 1;
-	for (int i=0;i<blocks.size();i++){
+	for (int i=0;i<(int)blocks.size();i++){
 		blocks[i].pos = i;
 		switch (blocks[i].type){
-		case CharBlock::CBT_FIXED: case CharBlock::CBT_CHOOSE:
+		case CBT_FIXED: case CBT_CHOOSE:
 			blocks[i].choosen = 0;
-			blocks[i].len = blocks[i].slowData.length();
-			blocks[i].data = blocks[i].slowData.data(); //QByteArray::data keeps the data in memory (in contrast to QString::toAscii and qPrintable which DON'T WORK HERE)
+			blocks[i].len = blocks[i].slowData.size();
+			blocks[i].data = blocks[i].slowData.data(); //points into blocks[i], so the copies in vars stay valid as long as blocks is unchanged
 			word[i] = *blocks[i].data;
 			totalPos*=blocks[i].len;
-			Q_ASSERT(blocks[i].len > 0);
-			if (blocks[i].type == CharBlock::CBT_FIXED) Q_ASSERT(blocks[i].len==1);
+			assert(blocks[i].len > 0);
+			if (blocks[i].type == CBT_FIXED) assert(blocks[i].len==1);
 			else vars[actualBlockCount++] = blocks[i];
 			break;
-		case CharBlock::CBT_BACKTRACK:
+		case CBT_BACKTRACK:
 			bts[actualBackTrackCount++] = blocks[i];
 			break;
-		default: Q_ASSERT(false);
+		default: assert(false);
 		}
 
 	}
-//	for (int i=0;i<actualBlockCount;i++)
-//		printf(">%s<\n",vars[i].data);
-	word[blocks.length()]=0;
-	if (actualBlockCount==0) {
+	//copies the referenced characters and prints the word
+	auto printWord = [&]() {
 		if (unlikely(actualBackTrackCount)) for (int j=0;j<actualBackTrackCount;j++)
 			word[bts[j].pos] = word[bts[j].backtrack];
-		printf("%s\n", word);
+		printf("%s\n", word.data());
+	};
+	word[blocks.size()]=0;
+	if (actualBlockCount==0) {
+		printWord();
 		return;
 	}
 
 	if (maxLines > 0) totalPos = maxLines;
-	long int progressNext = printProgress?totalPos / 10:totalPos;
+	int64_t progressNext = printProgress?totalPos / 10:totalPos;
+	auto printProgressLine = [&](int64_t r, const char* gap) {
+		cerr << "      Progress: " << r << "/" << totalPos << " (" << r*100/totalPos << "%)" << gap
+		     << r + startTotalPos << "/" << combinedTotalPos << " (" << (r + startTotalPos)*100/combinedTotalPos << "%)\n";
+	};
 
 	if (!randomized) {
-		long int r = 0;
-		if (printProgress)
-			fprintf(stderr, "      Progress: %li/%li (%i%%)    %li/%li (%i%%)\n", 
-			        r, totalPos, ((long int)(r)*100)/totalPos, 
-			        startTotalPos, combinedTotalPos, ((int64_t)(r + startTotalPos)*100)/combinedTotalPos);
+		int64_t r = 0;
+		if (printProgress) printProgressLine(r, "    ");
 		while (true) {
 			int i=0;
 			for (;i<actualBlockCount && vars[i].choosen == vars[i].len;  i++) {
@@ -278,23 +315,16 @@ void printPossibilities(QList<CharBlock>& blocks, bool randomized, int maxLines,
 			}
 			if (likely(i<actualBlockCount)) {
 				word[vars[i].pos] = vars[i].data[vars[i].choosen];
-				if (unlikely(actualBackTrackCount)) for (int j=0;j<actualBackTrackCount;j++)
-					word[bts[j].pos] = word[bts[j].backtrack];
-				printf("%s\n", word);
+				printWord();
 				r++;
 				if (unlikely(r>=progressNext)) {
 					if (printProgress) {
-						fprintf(stderr, "      Progress: %li/%li (%i%%)  %li/%li (%i%%)\n", 
-						        r, totalPos, ((long int)(r)*100)/totalPos, 
-						        r + startTotalPos, combinedTotalPos, ((int64_t)(r + startTotalPos)*100)/combinedTotalPos);
-						progressNext = qMin(totalPos, progressNext + totalPos/10);
+						printProgressLine(r, "  ");
+						progressNext = min(totalPos, progressNext + totalPos/10);
 					}
 					if (maxLines > 0 && r>=maxLines) break;
 				}
-			} else {
-	//			printf("%s\n", word);
-				break;
-			}
+			} else break;
 			vars[0].choosen+=1;
 			word[vars[0].pos] = vars[0].data[vars[0].choosen];
 		}
@@ -303,106 +333,105 @@ void printPossibilities(QList<CharBlock>& blocks, bool randomized, int maxLines,
 		for (int r=0;r<maxLines;r++) {
 			for (int i=0;i<actualBlockCount;i++)
 				word[vars[i].pos] = vars[i].slowData[randUntil(vars[i].len)];
-			if (unlikely(actualBackTrackCount)) for (int j=0;j<actualBackTrackCount;j++)
-				word[bts[j].pos] = word[bts[j].backtrack];
-			printf("%s\n", word);
+			printWord();
 		}
 	}
 }
 
 void printExpanded(const BlockString& bs, FILE* out = stdout) {
 	bool bt = false;
-	foreach (const CharBlock& cb, bs)
-		if (cb.type == CharBlock::CBT_BACKTRACK)
+	for (const CharBlock& cb: bs)
+		if (cb.type == CBT_BACKTRACK)
 			bt = true;
 	const char * bo = bt?"(":"";
 	const char * bc = bt?")":"";
-	foreach (const CharBlock& cb, bs)
-		if (cb.type == CharBlock::CBT_FIXED)
+	for (const CharBlock& cb: bs)
+		if (cb.type == CBT_FIXED)
 			fprintf(out,"%s%c%s", bo, cb.slowData[0], bc);
-		else if (cb.type == CharBlock::CBT_CHOOSE)
-			fprintf(out,"%s[%s]%s", bo, qPrintable(QString(cb.slowData).replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]")), bc);
-		else if (cb.type == CharBlock::CBT_BACKTRACK)
+		else if (cb.type == CBT_CHOOSE) {
+			string escaped;
+			for (char c: cb.slowData) {
+				if (c == '\\' || c == '[' || c == ']') escaped += '\\';
+				escaped += c;
+			}
+			fprintf(out,"%s[%s]%s", bo, escaped.c_str(), bc);
+		} else if (cb.type == CBT_BACKTRACK)
 			fprintf(out,"%s\\%i%s", bo, cb.backtrack+1, bc);
-		else
-			continue;
 	fprintf(out,"\n");
 }
 
 //expands a simplified [...] range to a list of all character matched by it
 //(simplified: no ^, no \, but -; not actually used for the ranges in an input regex but to define \d=[...])
-QByteArray convertRange(const QString& temp){
-	QByteArray res;
-	for (int j=0;j<temp.length();j++)
+string convertRange(const string& temp){
+	string res;
+	for (int j=0;j<(int)temp.size();j++)
 		if (temp[j] != '-' || j==0) res += temp[j];
 		else {
 			j++;
-			while (res.at(res.length()-1) < temp[j])
-				res += QChar(res[res.length()-1] + 1);
+			while (res.back() < temp[j])
+				res += char(res.back() + 1);
 		}
 	return res;
 }
 
 //removes all chars in charset from the char universe
-QByteArray invertCharset(const QString& charset){
-	QByteArray t = convertRange(ALL_CHARACTERS);
-	foreach (const QChar& c, charset) t.replace(c,"");
+string invertCharset(const string& charset){
+	string t = convertRange(ALL_CHARACTERS);
+	for (char c: charset) t.erase(remove(t.begin(), t.end(), c), t.end());
 	return t;
 }
 
-QByteArray decodeEscape(const QString& range, int& i){
-	Q_ASSERT(range[i] == '\\');
+string decodeEscape(const string& range, int& i){
+	assert(range[i] == '\\');
 	if (range[++i] == 'x') {
-		QByteArray temp; 
-		temp += hexCharacter(range[i+1], range[i+2]);
+		char c = hexCharacter(range[i+1], range[i+2]);
 		i+=2;
-		return temp;
+		return {c};
 	} else {
-		Q_ASSERT(characterClasses.contains(range[i]));
-		const QString& temp = characterClasses.value(range[i]); //nested character class
-		return convertRange(temp);
+		assert(contains(characterClasses, range[i]));
+		return convertRange(mapGetOrDefault(characterClasses, range[i])); //nested character class
 	}
 }
 
 //creates a block for a [..] range
-CharBlock createBlock(const QString& range, bool caseInsensitive){
-	Q_ASSERT(range.length() > 0);
-	CharBlock cb;
-//	qDebug("%s", qPrintable(range));
-	if (range.length()==1) {
-		cb.type = CharBlock::CBT_FIXED;
-		cb.slowData = range.toLatin1();
+CharBlock createBlock(const string& range, bool caseInsensitive){
+	assert(range.size() > 0);
+	CharBlock cb{};
+	if (range.size()==1) {
+		cb.type = CBT_FIXED;
+		cb.slowData = range;
 	} else {
-		cb.type = CharBlock::CBT_CHOOSE;
-		for (int i=(range.startsWith('^')?1:0);i<range.length();i++) {
+		cb.type = CBT_CHOOSE;
+		bool invert = range[0] == '^';
+		for (int i=(invert?1:0);i<(int)range.size();i++) {
 			if (range[i] == '\\') cb.slowData += decodeEscape(range, i);
-			else if (range[i] != '-' || i == 0) cb.slowData += charConv(range[i]);
+			else if (range[i] != '-' || i == 0) cb.slowData += range[i];
 			else {
 				i++;float x=3.;
-				unsigned char lookAhead = charConv(range[i]);
-				QByteArray temp;
+				unsigned char lookAhead = range[i];
+				string temp;
 				if (lookAhead == '\\') {
 					temp=decodeEscape(range, i);
 					lookAhead = temp[0];
-					temp.remove(0,1);
+					temp.erase(0,1);
 				}
-				while ((unsigned char)(cb.slowData.at(cb.slowData.length()-1)) < lookAhead)
-					cb.slowData += (cb.slowData[cb.slowData.length()-1] + 1);
+				while ((unsigned char)(cb.slowData.back()) < lookAhead)
+					cb.slowData += char(cb.slowData.back() + 1);
 				cb.slowData += temp;
 			}
 		}
 
-		if (range.startsWith("^"))
+		if (invert)
 			cb.slowData = invertCharset(cb.slowData);
 	}
 	if (caseInsensitive) {
-		for (int i=0;i<cb.slowData.size();i++) {
+		for (int i=0;i<(int)cb.slowData.size();i++) {
 			char c = cb.slowData[i];
-			if (c >= 'a' && c <= 'z' && !cb.slowData.contains(c-'a'+'A')) cb.slowData += c - 'a'+'A';
-			else if (c >= 'A' && c <= 'Z' && !cb.slowData.contains(c-'A'+'a')) cb.slowData += c - 'A'+'a';
+			char other = islower(c) ? toupper(c) : isupper(c) ? tolower(c) : c;
+			if (other != c && !contains(cb.slowData, other)) cb.slowData += other;
 		}
 		if (cb.slowData.size()>1)
-			cb.type = CharBlock::CBT_CHOOSE;
+			cb.type = CBT_CHOOSE;
 	}
 	return cb;
 }
@@ -410,31 +439,42 @@ CharBlock createBlock(const QString& range, bool caseInsensitive){
 
 
 //add all strings from lists[-1] to list[-2], repeated between minRep and maxRep times; reduces list.size by 2 and increase by maxRep-minRep+1
-void multiplyLists(QList<BlockStringList>& lists, int minRep = 1, int maxRep = 1){
-	if (minRep == 0 && maxRep == 0 || lists.size() == 1) return;
+void multiplyLists(vector<BlockStringList>& lists, int minRep = 1, int maxRep = 1){
+	if ((minRep == 0 && maxRep == 0) || lists.size() == 1) return;
 
-	const BlockStringList& repeat = lists.takeLast();
-	BlockStringList old;
-	old = lists.takeLast();
-	BlockStringList nev;
+	BlockStringList repeat = takeLast(lists);
+	BlockStringList old = takeLast(lists);
 	BlockStringList result;
-	if (minRep == 0) result << old;
+	if (minRep == 0) result = old;
 	for (int r = 1; r <= maxRep;r++) {
-		nev.clear();
-		for (int i=0;i<old.length();i++)
-			for (int j=0;j<repeat.length();j++)
-				nev.append(BlockString() << old[i] << repeat[j]);
+		BlockStringList nev;
+		for (const BlockString& o: old)
+			for (const BlockString& rep: repeat)
+				nev.push_back(concat(o, rep));
 		if (r >= minRep)
-			result << nev;
-		old = nev;
+			appendAll(result, nev);
+		old = move(nev);
 	}
-	lists.append(result);
+	lists.push_back(result);
 }
 
-void concatLists(QList<BlockStringList>& lists, bool merged) {
+void concatLists(vector<BlockStringList>& lists, bool merged) {
 	if (!merged) multiplyLists(lists);
-	BlockStringList enums =  lists.takeLast();
-	lists.last().append(enums);
+	BlockStringList enums = takeLast(lists);
+	appendAll(lists.back(), enums);
+}
+
+//multiplies the pending list into the stack if needed, then pushes a new list containing only s
+void addString(vector<BlockStringList>& lists, bool& merged, const BlockString& s) {
+	if (!merged) multiplyLists(lists);
+	lists.push_back({s});
+	merged = false;
+}
+
+//appends cb to every string in list
+void appendToAll(BlockStringList& list, const CharBlock& cb) {
+	for (BlockString& s: list)
+		s.push_back(cb);
 }
 
 /*
@@ -452,6 +492,7 @@ void concatLists(QList<BlockStringList>& lists, bool merged) {
 
 int main(int argc, char* argv[])
 {
+	try{
 	//============Parameters (above are some more)===========
 	int INFINITY_PLUS = 5;
 	int INFINITY_STAR = 5;
@@ -461,131 +502,84 @@ int main(int argc, char* argv[])
 	bool truncateLonger = false;
 	bool chooseRandomized = false;
 
-	//character classes
-	characterClasses.insert('d', "0-9");
-	characterClasses.insert('w', "0-9a-zA-Z_");
-	characterClasses.insert('s', " \t\n\r");
-	//escapes
-	characterClasses.insert('[', "[");
-	characterClasses.insert(']', "]");
-	characterClasses.insert('^', "^");
-	characterClasses.insert('\\', "\\");
+	//character classes and escapes
+	characterClasses = {{'d', "0-9"}, {'w', "0-9a-zA-Z_"}, {'s', " \t\n\r"},
+	                    {'[', "["}, {']', "]"}, {'^', "^"}, {'\\', "\\"}};
 
-	QMap<QChar, QString> escapes = characterClasses;
-	characterClasses.insert('-', "-");
-	//escapes
-	escapes.insert('{', "{");
-	escapes.insert('}', "}");
-	escapes.insert('(', "(");
-	escapes.insert(')', ")");
-
-	escapes.insert('+', "+");
-	escapes.insert('*', "*");
-	escapes.insert('?', "?");
-	escapes.insert('.', ".");
-	escapes.insert('$', "$");
-	escapes.insert('^', "^");
-	escapes.insert('.', ".");
-	escapes.insert('|', "|");
-	escapes.insert('n', "\n");
-	escapes.insert('r', "\r");
-	escapes.insert('t', "\t");
-	escapes.insert('a', "\x07");
-	escapes.insert('e', "\x1B");
-	escapes.insert('f', "\x0C");
-	escapes.insert('v', "\x0B");
-
-	escapes.insert('b', ""); //word sepator (ignored)
-	escapes.insert('B', ""); //word sepator (ignored)
-	escapes.insert('A', ""); //marker (ignored)
-	escapes.insert('Z', ""); //marker (ignored)
-	escapes.insert('z', ""); //marker f(ignored)
+	map<char, string> escapes = characterClasses;
+	characterClasses['-'] = "-";
+	escapes.insert({{'{', "{"}, {'}', "}"}, {'(', "("}, {')', ")"},
+	                {'+', "+"}, {'*', "*"}, {'?', "?"}, {'.', "."}, {'$', "$"}, {'|', "|"},
+	                {'n', "\n"}, {'r', "\r"}, {'t', "\t"}, {'a', "\x07"}, {'e', "\x1B"}, {'f', "\x0C"}, {'v', "\x0B"},
+	                {'b', ""}, {'B', ""}, //word separator (ignored)
+	                {'A', ""}, {'Z', ""}, {'z', ""}}); //marker (ignored)
 
 	for (int i = 1; i<argc;i++) {
-		QString arg = argv[i];
-		if (arg.startsWith("--")) arg = arg.mid(1);
-		if (arg == "-inf" || arg == "-infinity") {
-			INFINITY_PLUS = QString(argv[++i]).toInt();
-			INFINITY_STAR = QString(argv[i]).toInt();
-		} else if (arg=="-all") {
-			ALL_CHARACTERS = QString(argv[++i]);
-		} else if (arg=="-words"){
-			QString o = QString(argv[++i]);
-			escapes.insert('w', o);
-			characterClasses.insert('w', o);
-		} else if (arg=="-digits"){
-			QString o = QString(argv[++i]);
-			escapes.insert('d', o);
-			characterClasses.insert('d', o);
-		} else if (arg=="-reduce-to-charsets") expandOnly = true;
+		string arg = argv[i];
+		if (arg.compare(0, 2, "--") == 0) arg = arg.substr(1);
+		auto nextArg = [&]() { return string(++i < argc ? argv[i] : ""); };
+		if (arg == "-inf" || arg == "-infinity") INFINITY_PLUS = INFINITY_STAR = stoi(nextArg());
+		else if (arg=="-all") ALL_CHARACTERS = nextArg();
+		else if (arg=="-words") escapes['w'] = characterClasses['w'] = nextArg();
+		else if (arg=="-digits") escapes['d'] = characterClasses['d'] = nextArg();
+		else if (arg=="-reduce-to-charsets") expandOnly = true;
 		else if (arg=="-choose-randomized") chooseRandomized = true;
-		else if (arg=="-max-expand-lines") maxExpandLines=QString(argv[++i]).toInt();
+		else if (arg=="-max-expand-lines") maxExpandLines = stoi(nextArg());
 		else if (arg=="-progress") printProgress = true;
-		else if (arg=="-max-length") maxLength = QString(argv[++i]).toInt();
-		else if (arg=="-max-length-action") truncateLonger = QString(argv[++i]).toLower() == "truncate";
-		else  {
-			printf("RegEx-Solution-Generator\n");
-			printf("This program generates to a list of simple regexs all strings matching these regex\n");
-			printf("The syntax is pretty general, the allowed expressions are:\n");
-			printf("  [character set]\n");
-			printf("  {min, max}\n");
-			printf("  ?     equivalent to {0,1}\n");
-			printf("  +     equivalent to {1,INF} = {1,5}\n");
-			printf("  *     equivalent to {0,INF} = {1,5}\n");
-			printf("  .     equivalent to [ALL] = [0-9A-Za-z_+-...]\n");
-			printf("  \\x    escaped x (e.g. \\$) or character class (e.g. \\d) \n");
-			printf("  \\i    backtrack to match i\n");
-			printf("  (?i)  Active case insensitiveness\n");
-			printf("  (?-i) Disable case insensitiveness\n");
-			printf("INF is defined as 5, because no program can generate an infinite number of strings.\n");
-			printf("(actually it could print an infinite number of strings to stdout, but quantifiers are expanded before printing in the current implementation)\n");
-			printf("If you use nested optional brackets like (()?)? you may get duplicated strings.\n");
-			printf("Program options:\n");
-			printf("  --inf \"replacement of infinity\"\n");
-			printf("  --all \"character range of .)\n");
-			printf("  --words \"character range of \\w\"\n");
-			printf("  --digits \"character range of \\d\"\n");
-			printf("  --reduce-to-charsets\tGenerate a set of regex limited to charsets that match the same strings as the original regex\n");
-			printf("  --choose-randomized\tDon't print all possible matches in a systematic way, but choose random ones\n");
-			printf("  --max-expand-lines \"max matches printed foreach charset regex\"\n");
-			printf("  --progress\tPrint progress to stderr\n");
-			printf("  --max-length \"characters\"\tMaximal length\n");
-			printf("  --max-length-action \"ignore|truncate\"\tIgnore (def) or truncate longer words\n");
-
+		else if (arg=="-max-length") maxLength = stoi(nextArg());
+		else if (arg=="-max-length-action") {
+			string action = nextArg();
+			transform(action.begin(), action.end(), action.begin(), ::tolower);
+			truncateLonger = action == "truncate";
+		} else  {
+			fputs("RegEx-Solution-Generator\n"
+			      "This program generates to a list of simple regexs all strings matching these regex\n"
+			      "The syntax is pretty general, the allowed expressions are:\n"
+			      "  [character set]\n"
+			      "  {min, max}\n"
+			      "  ?     equivalent to {0,1}\n"
+			      "  +     equivalent to {1,INF} = {1,5}\n"
+			      "  *     equivalent to {0,INF} = {1,5}\n"
+			      "  .     equivalent to [ALL] = [0-9A-Za-z_+-...]\n"
+			      "  \\x    escaped x (e.g. \\$) or character class (e.g. \\d) \n"
+			      "  \\i    backtrack to match i\n"
+			      "  (?i)  Active case insensitiveness\n"
+			      "  (?-i) Disable case insensitiveness\n"
+			      "INF is defined as 5, because no program can generate an infinite number of strings.\n"
+			      "(actually it could print an infinite number of strings to stdout, but quantifiers are expanded before printing in the current implementation)\n"
+			      "If you use nested optional brackets like (()?)? you may get duplicated strings.\n"
+			      "Program options:\n"
+			      "  --inf \"replacement of infinity\"\n"
+			      "  --all \"character range of .)\n"
+			      "  --words \"character range of \\w\"\n"
+			      "  --digits \"character range of \\d\"\n"
+			      "  --reduce-to-charsets\tGenerate a set of regex limited to charsets that match the same strings as the original regex\n"
+			      "  --choose-randomized\tDon't print all possible matches in a systematic way, but choose random ones\n"
+			      "  --max-expand-lines \"max matches printed foreach charset regex\"\n"
+			      "  --progress\tPrint progress to stderr\n"
+			      "  --max-length \"characters\"\tMaximal length\n"
+			      "  --max-length-action \"ignore|truncate\"\tIgnore (def) or truncate longer words\n", stdout);
 			return 0;
 		}
 	}
 
-	characterClasses.insert('D', invertCharset(convertRange(characterClasses.value('d'))));
-	characterClasses.insert('W', invertCharset(convertRange(characterClasses.value('w'))));
-	characterClasses.insert('S', invertCharset(convertRange(characterClasses.value('s'))));
-	escapes.insert('D', characterClasses.value('D'));
-	escapes.insert('W', characterClasses.value('W'));
-	escapes.insert('S', characterClasses.value('S'));
+	//inverted classes \D \W \S
+	for (char c: {'d', 'w', 's'})
+		escapes[toupper(c)] = characterClasses[toupper(c)] = invertCharset(convertRange(characterClasses[c]));
 
 
 	//========================Actual RegExp Processing=======================
-	QTextStream in(stdin);
-	//in.setCodec(QTextCodec::codecForLocale());
-#ifndef Q_WS_WIN32
-	in.setCodec("utf-8");
-#endif
 	int loopCount = 0;
-	try{
-	while (true) {
-		QString cur = in.readLine();
-		if (cur.isNull()) break;
-		//printf(">%s<ü\n",cur.toUtf8().data());
-		//printf("%i:",cur.length());
-		//for (int i=0;i<cur.length();i++)
-		//	printf("%u-", (256+charConv(cur[i])*1) % 256);
+	string cur;
+	while (getline(cin, cur)) {
+		if (!cur.empty() && cur.back() == '\r') cur.pop_back();
 
 		bool merged = true;
 		bool caseInsensitive = false;
 		int nestingLevel = 0;
-		QList<int> nestedBrackets;
+		vector<int> nestedBrackets;
 		loopCount++;
-		if (printProgress) fprintf(stderr, "Processing regex %i: %s\n", loopCount, qPrintable(cur));
+		if (printProgress) cerr << "Processing regex " << loopCount << ": " << cur << "\n";
 		//Stack of (block-)stringlists
 		//Each stringlist contains all possible block match for a subterm of the regex (brackets or enums)
 		//Everything except charsets is expanded
@@ -593,97 +587,77 @@ int main(int argc, char* argv[])
 		//And multiplied => Replace list[-2] by all concatenated pairs of list[-1] and list[-2]
 		//Only | causes addition, everything else causes multiplication
 		//The stack will look like this: (+list) (*list) (+list) (*list) ... (+list) (*list) (temporary list)
-		QList< BlockStringList > lists;
-		lists << (BlockStringList()) << (BlockStringList() << BlockString());
+		vector<BlockStringList> lists{BlockStringList{}, BlockStringList{BlockString{}}};
 
-		for (int i=0;i<cur.length();i++){
-			switch (cur[i].toAscii()) {
+		for (int i=0;i<(int)cur.size();i++){
+			switch (cur[i]) {
 			case '^': case '$': break; //ignore start/end marker. (we always assume that they are there anyways)
 			case '[':{
-				if (!merged) multiplyLists(lists);
-
 				int n = i;
 				for (; cur[n] != ']'; n++) if (cur[n] == '\\') n++;
-				QString sub = cur.mid(i+1,n-1-i);
+				string sub = cur.substr(i+1,n-1-i);
 				i = n;
-
-				lists.append(BlockStringList() << (BlockString() << createBlock(sub, caseInsensitive )));
-				merged = false;
+				addString(lists, merged, {createBlock(sub, caseInsensitive)});
 				break;
 			}
 			case '\\':{
 				if (!merged) multiplyLists(lists);
 				merged = true;
-				QString sub;
 				i++;
-				if (cur[i].toAscii() == 'x') {
-					sub = hexCharacter(cur[i+1], cur[i+2]);
+				if (cur[i] == 'x') {
+					addString(lists, merged, {createBlock({hexCharacter(cur[i+1], cur[i+2])}, caseInsensitive)});
 					i+=2;
-				} else if (cur[i] >= '0' && cur[i] <= '9'){
-					int bt = cur[i].toLatin1() - '0';
-					if (i+1 < cur.length() && cur[i+1] >= '0' && cur[i+1] <= '9'){
+				} else if (isdigit(cur[i])){
+					int bt = cur[i] - '0';
+					if (i+1 < (int)cur.size() && isdigit(cur[i+1])){
 						bt*=10;
-						bt += cur[i+1].toLatin1() - '0';
+						bt += cur[i+1] - '0';
 						i++;
 					}
-					CharBlock cb;
-					cb.type = CharBlock::CBT_BACKTRACK;
-					cb.backtrack = bt;
-					lists.append(BlockStringList() << (BlockString() << cb));
-					merged = false;
-					break;
+					addString(lists, merged, {CharBlock{CBT_BACKTRACK, {}, bt}});
 				} else if (cur[i] == 'Q') { //  \Q ... \E literal quotation
 					BlockString temp;
 					for (i++; cur[i] != '\\' || cur[i+1] != 'E'; i++)
-						temp << createBlock(""+cur[i], caseInsensitive);
+						temp.push_back(createBlock({cur[i]}, caseInsensitive));
 					i++;
-					lists.append(BlockStringList() << temp);
-					merged=false;
-					break;
+					addString(lists, merged, temp);
 				} else {
-					Q_ASSERT(escapes.contains(cur[i]));
-					sub =  escapes.value(cur[i]);
-					if (sub.isEmpty())
-						break;
+					assert(contains(escapes, cur[i]));
+					string sub = mapGetOrDefault(escapes, cur[i]);
+					if (!sub.empty())
+						addString(lists, merged, {createBlock(sub, caseInsensitive)});
 				}
-				lists.append(BlockStringList() << (BlockString() << createBlock(sub,caseInsensitive)));
-				merged = false;
 				break;
 			}
 			case '.':
-				if (!merged) multiplyLists(lists);
-				lists.append(BlockStringList() << (BlockString() << createBlock(ALL_CHARACTERS, false)));
-				merged = false;
+				addString(lists, merged, {createBlock(ALL_CHARACTERS, false)});
 				break;
 			case '?':
 				if (merged) break; //ignore lazy
-				//Q_ASSERT(!merged); //don't be lazy
 				multiplyLists(lists, 0, 1);
 				merged = true;
 				break;
 			case '{': {
-				int n = cur.indexOf('}',i);
-				QString sub = cur.mid(i+1,n-1-i);
+				int n = cur.find('}',i);
+				vector<string> temp = split(cur.substr(i+1,n-1-i), ',');
 				i = n;
-
-				QStringList temp = sub.split(',');
-				Q_ASSERT(temp.size()==2 || temp.size()==1);
-				multiplyLists(lists, temp.first().toInt(), temp.last().isEmpty()?INFINITY_STAR:temp.last().toInt());
+				assert(temp.size()==2 || temp.size()==1);
+				multiplyLists(lists, temp.front().empty() ? 0 : stoi(temp.front()), temp.back().empty() ? INFINITY_STAR : stoi(temp.back()));
 				merged = true;
 				break;
 			}
 			case '+':
-				Q_ASSERT(!merged);
+				assert(!merged);
 				multiplyLists(lists, 1, INFINITY_PLUS);
 				merged = true;
 				break;
 			case '*':
-				Q_ASSERT(!merged);
+				assert(!merged);
 				multiplyLists(lists, 0, INFINITY_STAR);
 				merged = true;
 				break;
 			case '(': if (cur[i+1] == '?') {
-					Q_ASSERT(i + 3< cur.length());
+					assert(i + 3 < (int)cur.size());
 					//special command
 					i+=2;
 					if (cur[i] == '#') ; //comment
@@ -694,66 +668,48 @@ int main(int argc, char* argv[])
 				} else {
 					if (!merged) multiplyLists(lists);
 					nestingLevel++;
-					CharBlock cb;
-					cb.type = CharBlock::CBT_BACKTRACK_START;
-					cb.backtrack = nestingLevel;
-					lists.append(BlockStringList());
-					lists.append(BlockStringList() << (BlockString() << cb));
-					nestedBrackets << nestingLevel;
+					lists.push_back({});
+					lists.push_back({BlockString{CharBlock{CBT_BACKTRACK_START, {}, nestingLevel}}});
+					nestedBrackets.push_back(nestingLevel);
 					merged = true;
 				}
 				break;
-			case ')': {
-				if (!merged) multiplyLists(lists);
-				concatLists(lists,true);
-				CharBlock cb;
-				cb.type = CharBlock::CBT_BACKTRACK_END;
-				cb.backtrack = nestedBrackets.takeLast();
-				for (int i=0;i<lists.last().size();i++)
-					lists.last()[i].append(cb);
+			case ')':
+				concatLists(lists, merged);
+				appendToAll(lists.back(), {CBT_BACKTRACK_END, {}, takeLast(nestedBrackets)});
 				merged = false;
 				break;
-			}
-			case '|':{
+			case '|':
 				concatLists(lists, merged);
-				if (!nestedBrackets.isEmpty()) {
-					CharBlock cb;
-					cb.type = CharBlock::CBT_BACKTRACK_END;
-					cb.backtrack = nestedBrackets.last();
-					for (int i=0;i<lists.last().size();i++)
-						lists.last()[i].append(cb);
-					cb.type = CharBlock::CBT_BACKTRACK_START;
-					lists.append(BlockStringList() << (BlockString() << cb));
-				} else lists.append(BlockStringList() << BlockString());
+				if (!nestedBrackets.empty()) {
+					appendToAll(lists.back(), {CBT_BACKTRACK_END, {}, nestedBrackets.back()});
+					lists.push_back({BlockString{CharBlock{CBT_BACKTRACK_START, {}, nestedBrackets.back()}}});
+				} else lists.push_back({BlockString{}});
 				merged = true;
 				break;
-			//case ']': case '}': Q_ASSERT(false); return;
-			} 
 			default:
-				if (!merged) multiplyLists(lists);
-				lists.append(BlockStringList() << (BlockString() << createBlock(""+cur[i],caseInsensitive)));
-				merged = false;
+				addString(lists, merged, {createBlock({cur[i]}, caseInsensitive)});
 			}
 		}
 
 		concatLists(lists,merged);
 
-		QList<BlockString> rbs;
+		vector<BlockString> rbs;
 		int64_t totalPos = 0, curPos = 0;
-		for (int i=0;i<lists.first().length();i++) {
-			BlockString bs = purifyBacktracking(lists.first()[i]);
-			if (maxLength > 0 && bs.size() > maxLength) {
+		for (const BlockString& s: lists.front()) {
+			BlockString bs = purifyBacktracking(s);
+			if (maxLength > 0 && (int)bs.size() > maxLength) {
 				if (!truncateLonger) continue;
-				else bs.erase(bs.begin() + maxLength, bs.end());
+				else bs.resize(maxLength);
 			}
-			rbs << bs;
+			rbs.push_back(bs);
 			totalPos += countPossibilities(bs);
 		}
-		for (int i=0;i<rbs.size();i++) {
+		for (int i=0;i<(int)rbs.size();i++) {
 			BlockString& bs = rbs[i];
 			if (!expandOnly) {
 				if (printProgress) {
-					fprintf(stderr, "    Printing subregex %i/%i of %i:%s\n",  i+1, lists.first().length(), loopCount, qPrintable(cur), curPos, totalPos);
+					cerr << "    Printing subregex " << i+1 << "/" << lists.front().size() << " of " << loopCount << ":" << cur << "\n";
 					printExpanded(bs,stderr);
 				}
 				printPossibilities(bs,chooseRandomized,maxExpandLines,curPos, totalPos);
@@ -762,12 +718,12 @@ int main(int argc, char* argv[])
 			}
 			curPos += countPossibilities(bs);
 		}
-		Q_ASSERT(lists.size()==1);
+		assert(lists.size()==1);
 	}
 	} catch (const char* err)  {
-		fprintf(stderr, "Error: %s\n\n", err);
+		cerr << "Error: " << err << "\n\n";
+	} catch (const exception& err)  {
+		cerr << "Error: " << err.what() << "\n\n";
 	}
 	return 0;
 }
-
-
