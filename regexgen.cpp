@@ -92,7 +92,6 @@ int hexToInt(const char c){
   throw "invalid character";
 }
 char hexCharacter(char c1, char c2){
-cerr << ">" << c1 << "," << c2 << "<\n";
 	return (hexToInt(c1) << 4) + hexToInt(c2);
 }
 
@@ -118,6 +117,17 @@ void insertPoint(int pos, int len, vector<int>& starts, vector<int>& ends){
 void removeBlock(BlockString& str, int pos, vector<int>& starts, vector<int>& ends){
 	removePoint(pos, starts, ends);
 	removeAt(str, pos);
+}
+//if str[j] is an unprocessed reference, copy it until there is one reference per character of the referenced bracket
+void expandReference(BlockString& str, int j, vector<int>& starts, vector<int>& ends){
+	if (str[j].type != CBT_BACKTRACK || str[j].backtrack < 0) return;
+	int l = ends[str[j].backtrack] - starts[str[j].backtrack];
+	if (l==0) removeBlock(str, j, starts, ends);
+	else {
+		insertPoint(j, l-1, starts, ends);
+		str[j].backtrack = - str[j].backtrack - 1; //invert backtrack id to mark processed references
+		str.insert(str.begin() + j, l-1, CharBlock(str[j]));
+	}
 }
 
 //Replace all backtrack references to bracket pairs by references to one certain character
@@ -153,7 +163,7 @@ BlockString purifyBacktracking(const BlockString& strin){
 		}
 
 	if (contains(btStart, -1)) throw "invalid backtrack index (match bracket not opened)";
-	if (contains(btStart, -1)) throw "invalid backtrack index (match bracket not closed)";
+	if (contains(btEnd, -1)) throw "invalid backtrack index (match bracket not closed)";
 	//remove now useless bracket-ids
 	for (int i=str.size()-1;i>=0;i--)
 		if (isBracket(str[i]))
@@ -187,35 +197,15 @@ BlockString purifyBacktracking(const BlockString& strin){
 				stack.pop_back();
 				processing.pop_back();
 				//copy reference until we have one reference per character
-				for (int j=btEnd[c]-1; j >= btStart[c]; j--){
-					if (str[j].type == CBT_BACKTRACK && str[j].backtrack >= 0) {
-						int l = btEnd[str[j].backtrack] - btStart[str[j].backtrack];
-						if (l==0) {
-							removeBlock(str, i, btStart, btEnd);
-						} else {
-							insertPoint(j, l-1, btStart, btEnd);
-							str[j].backtrack = - str[j].backtrack - 1; //invert backtrack id to mark processed references
-							str.insert(str.begin() + j, l-1, CharBlock(str[j]));
-						}
-					}
-				}
+				for (int j=btEnd[c]-1; j >= btStart[c]; j--)
+					expandReference(str, j, btStart, btEnd);
 			}
 		}
 	}
 
 	//copy reference until we have one reference per character (for references not in brackets)
-	for (int j=str.size()-1; j >= 0; j--){
-		if (str[j].type == CBT_BACKTRACK && str[j].backtrack >= 0) {
-			int l = btEnd[str[j].backtrack] - btStart[str[j].backtrack];
-			if (l==0) {
-				removeBlock(str, j, btStart, btEnd);
-			} else {
-				insertPoint(j, l-1, btStart, btEnd);
-				str[j].backtrack = - str[j].backtrack - 1; //invert backtrack id to mark processed references
-				str.insert(str.begin() + j, l-1, CharBlock(str[j]));
-			}
-		}
-	}
+	for (int j=str.size()-1; j >= 0; j--)
+		expandReference(str, j, btStart, btEnd);
 
 
 	//now all backtrack references have the right length => replace backtrack by character index
@@ -407,7 +397,7 @@ CharBlock createBlock(const string& range, bool caseInsensitive){
 			if (range[i] == '\\') cb.slowData += decodeEscape(range, i);
 			else if (range[i] != '-' || i == 0) cb.slowData += range[i];
 			else {
-				i++;float x=3.;
+				i++;
 				unsigned char lookAhead = range[i];
 				string temp;
 				if (lookAhead == '\\') {
@@ -440,7 +430,7 @@ CharBlock createBlock(const string& range, bool caseInsensitive){
 
 //add all strings from lists[-1] to list[-2], repeated between minRep and maxRep times; reduces list.size by 2 and increase by maxRep-minRep+1
 void multiplyLists(vector<BlockStringList>& lists, int minRep = 1, int maxRep = 1){
-	if ((minRep == 0 && maxRep == 0) || lists.size() == 1) return;
+	if (lists.size() == 1) return;
 
 	BlockStringList repeat = takeLast(lists);
 	BlockStringList old = takeLast(lists);
@@ -517,7 +507,7 @@ int main(int argc, char* argv[])
 	for (int i = 1; i<argc;i++) {
 		string arg = argv[i];
 		if (arg.compare(0, 2, "--") == 0) arg = arg.substr(1);
-		auto nextArg = [&]() { return string(++i < argc ? argv[i] : ""); };
+		auto nextArg = [&]() { if (++i >= argc) throw "missing option value"; return string(argv[i]); };
 		if (arg == "-inf" || arg == "-infinity") INFINITY_PLUS = INFINITY_STAR = stoi(nextArg());
 		else if (arg=="-all") ALL_CHARACTERS = nextArg();
 		else if (arg=="-words") escapes['w'] = characterClasses['w'] = nextArg();
@@ -539,7 +529,7 @@ int main(int argc, char* argv[])
 			      "  {min, max}\n"
 			      "  ?     equivalent to {0,1}\n"
 			      "  +     equivalent to {1,INF} = {1,5}\n"
-			      "  *     equivalent to {0,INF} = {1,5}\n"
+			      "  *     equivalent to {0,INF} = {0,5}\n"
 			      "  .     equivalent to [ALL] = [0-9A-Za-z_+-...]\n"
 			      "  \\x    escaped x (e.g. \\$) or character class (e.g. \\d) \n"
 			      "  \\i    backtrack to match i\n"
@@ -550,7 +540,7 @@ int main(int argc, char* argv[])
 			      "If you use nested optional brackets like (()?)? you may get duplicated strings.\n"
 			      "Program options:\n"
 			      "  --inf \"replacement of infinity\"\n"
-			      "  --all \"character range of .)\n"
+			      "  --all \"character range of .\"\n"
 			      "  --words \"character range of \\w\"\n"
 			      "  --digits \"character range of \\d\"\n"
 			      "  --reduce-to-charsets\tGenerate a set of regex limited to charsets that match the same strings as the original regex\n"
@@ -594,7 +584,10 @@ int main(int argc, char* argv[])
 			case '^': case '$': break; //ignore start/end marker. (we always assume that they are there anyways)
 			case '[':{
 				int n = i;
-				for (; cur[n] != ']'; n++) if (cur[n] == '\\') n++;
+				for (; cur[n] != ']'; n++) {
+					if (cur[n] == '\\') n++;
+					if (n >= (int)cur.size()) throw "missing ]";
+				}
 				string sub = cur.substr(i+1,n-1-i);
 				i = n;
 				addString(lists, merged, {createBlock(sub, caseInsensitive)});
@@ -603,7 +596,7 @@ int main(int argc, char* argv[])
 			case '\\':{
 				if (!merged) multiplyLists(lists);
 				merged = true;
-				i++;
+				if (++i >= (int)cur.size()) throw "missing character after \\";
 				if (cur[i] == 'x') {
 					addString(lists, merged, {createBlock({hexCharacter(cur[i+1], cur[i+2])}, caseInsensitive)});
 					i+=2;
@@ -616,6 +609,7 @@ int main(int argc, char* argv[])
 					}
 					addString(lists, merged, {CharBlock{CBT_BACKTRACK, {}, bt}});
 				} else if (cur[i] == 'Q') { //  \Q ... \E literal quotation
+					if (cur.find("\\E", i) == string::npos) throw "missing \\E";
 					BlockString temp;
 					for (i++; cur[i] != '\\' || cur[i+1] != 'E'; i++)
 						temp.push_back(createBlock({cur[i]}, caseInsensitive));
@@ -639,6 +633,7 @@ int main(int argc, char* argv[])
 				break;
 			case '{': {
 				int n = cur.find('}',i);
+				if (n < 0) throw "missing }";
 				vector<string> temp = split(cur.substr(i+1,n-1-i), ',');
 				i = n;
 				assert(temp.size()==2 || temp.size()==1);
@@ -675,6 +670,7 @@ int main(int argc, char* argv[])
 				}
 				break;
 			case ')':
+				if (nestedBrackets.empty()) throw "missing (";
 				concatLists(lists, merged);
 				appendToAll(lists.back(), {CBT_BACKTRACK_END, {}, takeLast(nestedBrackets)});
 				merged = false;
@@ -692,6 +688,7 @@ int main(int argc, char* argv[])
 			}
 		}
 
+		if (!nestedBrackets.empty()) throw "missing )";
 		concatLists(lists,merged);
 
 		vector<BlockString> rbs;
@@ -709,7 +706,7 @@ int main(int argc, char* argv[])
 			BlockString& bs = rbs[i];
 			if (!expandOnly) {
 				if (printProgress) {
-					cerr << "    Printing subregex " << i+1 << "/" << lists.front().size() << " of " << loopCount << ":" << cur << "\n";
+					cerr << "    Printing subregex " << i+1 << "/" << rbs.size() << " of " << loopCount << ":" << cur << "\n";
 					printExpanded(bs,stderr);
 				}
 				printPossibilities(bs,chooseRandomized,maxExpandLines,curPos, totalPos);
