@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cctype>
 #include <cassert>
+#include <stdexcept>
 using namespace std;
 
 #define likely(x)       __builtin_expect(!!(x), 1)
@@ -18,7 +19,7 @@ using namespace std;
 
 
 map<char, string> characterClasses;
-string ALL_CHARACTERS = "0-9A-Za-z_+-*/=<>()[]{}!.,;:$%\"'#~&\\\\|@^?";
+string ALL_CHARACTERS = "-0-9A-Za-z_+*/=<>()[]{}!.,;:$%\"'#~&\\\\|@^?";
 bool printProgress = false;
 
 enum BlockType {CBT_FIXED, CBT_CHOOSE, CBT_BACKTRACK_START, CBT_BACKTRACK_END, CBT_BACKTRACK};
@@ -70,6 +71,25 @@ vector<T> concat(const vector<T>& a, const vector<T>& b) {
 	appendAll(r, b);
 	return r;
 }
+//a*b, or INT64_MAX if that overflows
+inline int64_t saturatedMul(int64_t a, int64_t b) { int64_t r; return __builtin_mul_overflow(a, b, &r) ? INT64_MAX : r; }
+//a+b, or INT64_MAX if that overflows
+inline int64_t saturatedAdd(int64_t a, int64_t b) { int64_t r; return __builtin_add_overflow(a, b, &r) ? INT64_MAX : r; }
+//s as int, throws if s is not exactly a number
+int toInt(const string& s) {
+	size_t end = 0;
+	int r = 0;
+	try { r = stoi(s, &end); } catch (const exception&) {}
+	if (end == 0 || end != s.size()) throw runtime_error("not a number: \"" + s + "\"");
+	return r;
+}
+//s without repeated characters, keeping the first occurrence
+string withoutDuplicates(const string& s) {
+	string r;
+	for (char c: s)
+		if (!contains(r, c)) r += c;
+	return r;
+}
 //splits s at every sep (like QString::split, "" gives {""})
 vector<string> split(const string& s, char sep) {
 	vector<string> r{""};
@@ -89,10 +109,12 @@ int hexToInt(const char c){
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return 10 + c - 'a';
   if (c >= 'A' && c <= 'F') return 10 + c - 'A';
-  throw "invalid character";
+  throw runtime_error("invalid hex digit");
 }
-char hexCharacter(char c1, char c2){
-	return (hexToInt(c1) << 4) + hexToInt(c2);
+//the character given by the two hex digits after position i in s
+char hexCharacter(const string& s, int i){
+	if (i+2 >= (int)s.size()) throw runtime_error("incomplete \\x escape");
+	return (hexToInt(s[i+1]) << 4) + hexToInt(s[i+2]);
 }
 
 //true for the blocks marking start or end of a bracket
@@ -162,8 +184,8 @@ BlockString purifyBacktracking(const BlockString& strin){
 				btEnd[rid] = i;
 		}
 
-	if (contains(btStart, -1)) throw "invalid backtrack index (match bracket not opened)";
-	if (contains(btEnd, -1)) throw "invalid backtrack index (match bracket not closed)";
+	if (contains(btStart, -1)) throw runtime_error("invalid backtrack index (match bracket not opened)");
+	if (contains(btEnd, -1)) throw runtime_error("invalid backtrack index (match bracket not closed)");
 	//remove now useless bracket-ids
 	for (int i=str.size()-1;i>=0;i--)
 		if (isBracket(str[i]))
@@ -188,7 +210,7 @@ BlockString purifyBacktracking(const BlockString& strin){
 			for (int j=btStart[c]; j < btEnd[c]; j++)
 				if (str[j].type == CBT_BACKTRACK && str[j].backtrack >= 0)
 					if (!contains(higherPrio, str[j].backtrack) && !done[str[j].backtrack]) {
-						if (contains(processing, str[j].backtrack)) throw "Recursive backtrack reference";
+						if (contains(processing, str[j].backtrack)) throw runtime_error("Recursive backtrack reference");
 						higherPrio.push_back(str[j].backtrack);
 					}
 			if (!higherPrio.empty()) {
@@ -241,19 +263,18 @@ int64_t countPossibilities(const BlockString& blocks) {
 	int64_t totalPos = 1;
 	for (const CharBlock& b: blocks)
 		if (b.type == CBT_CHOOSE)
-			totalPos = totalPos * b.slowData.size();
+			totalPos = saturatedMul(totalPos, b.slowData.size());
 	return totalPos;
 }
 
 //takes a simplified like (\[.*\]|.)* and prints all possibilities to choose characters in the character sets
 //(this will generate thousand-millions of equal-length words)
-void printPossibilities(BlockString& blocks, bool randomized, int maxLines, int64_t startTotalPos, int64_t combinedTotalPos){
+void printPossibilities(BlockString& blocks, bool randomized, int64_t maxLines, int64_t startTotalPos, int64_t combinedTotalPos){
 	vector<char> word(blocks.size()+1);
 	vector<CharBlock> vars(blocks.size()+1);
 	vector<CharBlock> bts(blocks.size()+1);
 	int actualBlockCount = 0;
 	int actualBackTrackCount = 0;
-	int64_t totalPos = 1;
 	for (int i=0;i<(int)blocks.size();i++){
 		blocks[i].pos = i;
 		switch (blocks[i].type){
@@ -262,7 +283,6 @@ void printPossibilities(BlockString& blocks, bool randomized, int maxLines, int6
 			blocks[i].len = blocks[i].slowData.size();
 			blocks[i].data = blocks[i].slowData.data(); //points into blocks[i], so the copies in vars stay valid as long as blocks is unchanged
 			word[i] = *blocks[i].data;
-			totalPos*=blocks[i].len;
 			assert(blocks[i].len > 0);
 			if (blocks[i].type == CBT_FIXED) assert(blocks[i].len==1);
 			else vars[actualBlockCount++] = blocks[i];
@@ -286,11 +306,12 @@ void printPossibilities(BlockString& blocks, bool randomized, int maxLines, int6
 		return;
 	}
 
-	if (maxLines > 0) totalPos = maxLines;
+	int64_t totalPos = maxLines > 0 ? maxLines : countPossibilities(blocks);
 	int64_t progressNext = printProgress?totalPos / 10:totalPos;
+	auto percent = [](int64_t a, int64_t b) { return int(100.0 * a / b); };
 	auto printProgressLine = [&](int64_t r, const char* gap) {
-		cerr << "      Progress: " << r << "/" << totalPos << " (" << r*100/totalPos << "%)" << gap
-		     << r + startTotalPos << "/" << combinedTotalPos << " (" << (r + startTotalPos)*100/combinedTotalPos << "%)\n";
+		cerr << "      Progress: " << r << "/" << totalPos << " (" << percent(r, totalPos) << "%)" << gap
+		     << r + startTotalPos << "/" << combinedTotalPos << " (" << percent(r + startTotalPos, combinedTotalPos) << "%)\n";
 	};
 
 	if (!randomized) {
@@ -319,8 +340,7 @@ void printPossibilities(BlockString& blocks, bool randomized, int maxLines, int6
 			word[vars[0].pos] = vars[0].data[vars[0].choosen];
 		}
 	} else {
-		if (maxLines <= 0) maxLines = totalPos;
-		for (int r=0;r<maxLines;r++) {
+		for (int64_t r=0;r<totalPos;r++) {
 			for (int i=0;i<actualBlockCount;i++)
 				word[vars[i].pos] = vars[i].slowData[randUntil(vars[i].len)];
 			printWord();
@@ -374,18 +394,18 @@ string invertCharset(const string& charset){
 string decodeEscape(const string& range, int& i){
 	assert(range[i] == '\\');
 	if (range[++i] == 'x') {
-		char c = hexCharacter(range[i+1], range[i+2]);
+		char c = hexCharacter(range, i);
 		i+=2;
 		return {c};
 	} else {
-		assert(contains(characterClasses, range[i]));
+		if (!contains(characterClasses, range[i])) throw runtime_error(string("unknown escape in character set: \\") + range[i]);
 		return convertRange(mapGetOrDefault(characterClasses, range[i])); //nested character class
 	}
 }
 
 //creates a block for a [..] range
 CharBlock createBlock(const string& range, bool caseInsensitive){
-	assert(range.size() > 0);
+	if (range.empty()) throw runtime_error("empty character set");
 	CharBlock cb{};
 	if (range.size()==1) {
 		cb.type = CBT_FIXED;
@@ -395,7 +415,7 @@ CharBlock createBlock(const string& range, bool caseInsensitive){
 		bool invert = range[0] == '^';
 		for (int i=(invert?1:0);i<(int)range.size();i++) {
 			if (range[i] == '\\') cb.slowData += decodeEscape(range, i);
-			else if (range[i] != '-' || i == 0) cb.slowData += range[i];
+			else if (range[i] != '-' || i == 0 || i+1 == (int)range.size()) cb.slowData += range[i]; //- at start or end is literal
 			else {
 				i++;
 				unsigned char lookAhead = range[i];
@@ -413,6 +433,8 @@ CharBlock createBlock(const string& range, bool caseInsensitive){
 
 		if (invert)
 			cb.slowData = invertCharset(cb.slowData);
+		cb.slowData = withoutDuplicates(cb.slowData); //e.g. [aa], or \\ twice in inverted sets
+		if (cb.slowData.empty()) throw runtime_error("character set matches nothing: [" + range + "]");
 	}
 	if (caseInsensitive) {
 		for (int i=0;i<(int)cb.slowData.size();i++) {
@@ -507,16 +529,16 @@ int main(int argc, char* argv[])
 	for (int i = 1; i<argc;i++) {
 		string arg = argv[i];
 		if (arg.compare(0, 2, "--") == 0) arg = arg.substr(1);
-		auto nextArg = [&]() { if (++i >= argc) throw "missing option value"; return string(argv[i]); };
-		if (arg == "-inf" || arg == "-infinity") INFINITY_PLUS = INFINITY_STAR = stoi(nextArg());
+		auto nextArg = [&]() { if (++i >= argc) throw runtime_error("missing option value"); return string(argv[i]); };
+		if (arg == "-inf" || arg == "-infinity") INFINITY_PLUS = INFINITY_STAR = toInt(nextArg());
 		else if (arg=="-all") ALL_CHARACTERS = nextArg();
 		else if (arg=="-words") escapes['w'] = characterClasses['w'] = nextArg();
 		else if (arg=="-digits") escapes['d'] = characterClasses['d'] = nextArg();
 		else if (arg=="-reduce-to-charsets") expandOnly = true;
 		else if (arg=="-choose-randomized") chooseRandomized = true;
-		else if (arg=="-max-expand-lines") maxExpandLines = stoi(nextArg());
+		else if (arg=="-max-expand-lines") maxExpandLines = toInt(nextArg());
 		else if (arg=="-progress") printProgress = true;
-		else if (arg=="-max-length") maxLength = stoi(nextArg());
+		else if (arg=="-max-length") maxLength = toInt(nextArg());
 		else if (arg=="-max-length-action") {
 			string action = nextArg();
 			transform(action.begin(), action.end(), action.begin(), ::tolower);
@@ -560,8 +582,9 @@ int main(int argc, char* argv[])
 
 	//========================Actual RegExp Processing=======================
 	int loopCount = 0;
+	bool failed = false;
 	string cur;
-	while (getline(cin, cur)) {
+	while (getline(cin, cur)) try {
 		if (!cur.empty() && cur.back() == '\r') cur.pop_back();
 
 		bool merged = true;
@@ -578,15 +601,18 @@ int main(int argc, char* argv[])
 		//Only | causes addition, everything else causes multiplication
 		//The stack will look like this: (+list) (*list) (+list) (*list) ... (+list) (*list) (temporary list)
 		vector<BlockStringList> lists{BlockStringList{}, BlockStringList{BlockString{}}};
+		bool quantified = false; //previous token was a quantifier
 
 		for (int i=0;i<(int)cur.size();i++){
+			bool afterQuantifier = quantified;
+			quantified = false;
 			switch (cur[i]) {
 			case '^': case '$': break; //ignore start/end marker. (we always assume that they are there anyways)
 			case '[':{
 				int n = i;
 				for (; cur[n] != ']'; n++) {
 					if (cur[n] == '\\') n++;
-					if (n >= (int)cur.size()) throw "missing ]";
+					if (n >= (int)cur.size()) throw runtime_error("missing ]");
 				}
 				string sub = cur.substr(i+1,n-1-i);
 				i = n;
@@ -596,9 +622,9 @@ int main(int argc, char* argv[])
 			case '\\':{
 				if (!merged) multiplyLists(lists);
 				merged = true;
-				if (++i >= (int)cur.size()) throw "missing character after \\";
+				if (++i >= (int)cur.size()) throw runtime_error("missing character after \\");
 				if (cur[i] == 'x') {
-					addString(lists, merged, {createBlock({hexCharacter(cur[i+1], cur[i+2])}, caseInsensitive)});
+					addString(lists, merged, {createBlock({hexCharacter(cur, i)}, caseInsensitive)});
 					i+=2;
 				} else if (isdigit(cur[i])){
 					int bt = cur[i] - '0';
@@ -609,14 +635,14 @@ int main(int argc, char* argv[])
 					}
 					addString(lists, merged, {CharBlock{CBT_BACKTRACK, {}, bt}});
 				} else if (cur[i] == 'Q') { //  \Q ... \E literal quotation
-					if (cur.find("\\E", i) == string::npos) throw "missing \\E";
+					if (cur.find("\\E", i) == string::npos) throw runtime_error("missing \\E");
 					BlockString temp;
 					for (i++; cur[i] != '\\' || cur[i+1] != 'E'; i++)
 						temp.push_back(createBlock({cur[i]}, caseInsensitive));
 					i++;
 					addString(lists, merged, temp);
 				} else {
-					assert(contains(escapes, cur[i]));
+					if (!contains(escapes, cur[i])) throw runtime_error(string("unknown escape: \\") + cur[i]);
 					string sub = mapGetOrDefault(escapes, cur[i]);
 					if (!sub.empty())
 						addString(lists, merged, {createBlock(sub, caseInsensitive)});
@@ -627,39 +653,48 @@ int main(int argc, char* argv[])
 				addString(lists, merged, {createBlock(ALL_CHARACTERS, false)});
 				break;
 			case '?':
-				if (merged) break; //ignore lazy
+				if (afterQuantifier) break; //ignore lazy
+				if (merged) throw runtime_error("nothing to repeat before ?");
 				multiplyLists(lists, 0, 1);
 				merged = true;
+				quantified = true;
 				break;
 			case '{': {
+				if (merged) throw runtime_error("nothing to repeat before {");
 				int n = cur.find('}',i);
-				if (n < 0) throw "missing }";
-				vector<string> temp = split(cur.substr(i+1,n-1-i), ',');
+				if (n < 0) throw runtime_error("missing }");
+				string sub = cur.substr(i+1,n-1-i);
+				vector<string> temp = split(sub, ',');
 				i = n;
-				assert(temp.size()==2 || temp.size()==1);
-				multiplyLists(lists, temp.front().empty() ? 0 : stoi(temp.front()), temp.back().empty() ? INFINITY_STAR : stoi(temp.back()));
+				if (temp.size() > 2) throw runtime_error("invalid {min,max}: {" + sub + "}");
+				multiplyLists(lists, temp.front().empty() ? 0 : toInt(temp.front()), temp.back().empty() ? INFINITY_STAR : toInt(temp.back()));
 				merged = true;
+				quantified = true;
 				break;
 			}
 			case '+':
-				assert(!merged);
+				if (afterQuantifier) break; //ignore possessive
+				if (merged) throw runtime_error("nothing to repeat before +");
 				multiplyLists(lists, 1, INFINITY_PLUS);
 				merged = true;
+				quantified = true;
 				break;
 			case '*':
-				assert(!merged);
+				if (afterQuantifier) break; //ignore possessive
+				if (merged) throw runtime_error("nothing to repeat before *");
 				multiplyLists(lists, 0, INFINITY_STAR);
 				merged = true;
+				quantified = true;
 				break;
 			case '(': if (cur[i+1] == '?') {
-					assert(i + 3 < (int)cur.size());
 					//special command
 					i+=2;
 					if (cur[i] == '#') ; //comment
 					else if (cur[i] == 'i') caseInsensitive = true;
 					else if (cur[i] == '-' && cur[i+1] == 'i') caseInsensitive = false;
-					else throw "Unknown special (? bracket command";
-					while (cur[i]!=')') i++;
+					else throw runtime_error("Unknown special (? bracket command");
+					i = cur.find(')', i);
+					if (i < 0) throw runtime_error("missing )");
 				} else {
 					if (!merged) multiplyLists(lists);
 					nestingLevel++;
@@ -670,7 +705,7 @@ int main(int argc, char* argv[])
 				}
 				break;
 			case ')':
-				if (nestedBrackets.empty()) throw "missing (";
+				if (nestedBrackets.empty()) throw runtime_error("missing (");
 				concatLists(lists, merged);
 				appendToAll(lists.back(), {CBT_BACKTRACK_END, {}, takeLast(nestedBrackets)});
 				merged = false;
@@ -688,7 +723,7 @@ int main(int argc, char* argv[])
 			}
 		}
 
-		if (!nestedBrackets.empty()) throw "missing )";
+		if (!nestedBrackets.empty()) throw runtime_error("missing )");
 		concatLists(lists,merged);
 
 		vector<BlockString> rbs;
@@ -700,7 +735,7 @@ int main(int argc, char* argv[])
 				else bs.resize(maxLength);
 			}
 			rbs.push_back(bs);
-			totalPos += countPossibilities(bs);
+			totalPos = saturatedAdd(totalPos, countPossibilities(bs));
 		}
 		for (int i=0;i<(int)rbs.size();i++) {
 			BlockString& bs = rbs[i];
@@ -713,14 +748,16 @@ int main(int argc, char* argv[])
 			} else {
 				printExpanded(bs);
 			}
-			curPos += countPossibilities(bs);
+			curPos = saturatedAdd(curPos, countPossibilities(bs));
 		}
 		assert(lists.size()==1);
-	}
-	} catch (const char* err)  {
-		cerr << "Error: " << err << "\n\n";
 	} catch (const exception& err)  {
-		cerr << "Error: " << err.what() << "\n\n";
+		cerr << "Error in regex " << loopCount << ": " << err.what() << "\n";
+		failed = true;
 	}
-	return 0;
+	return failed ? 1 : 0;
+	} catch (const exception& err)  {
+		cerr << "Error: " << err.what() << "\n";
+		return 1;
+	}
 }
