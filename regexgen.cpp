@@ -12,6 +12,9 @@
 #include <cctype>
 #include <cassert>
 #include <stdexcept>
+#include <cstring>
+#include <random>
+#include <chrono>
 using namespace std;
 
 #define likely(x)       __builtin_expect(!!(x), 1)
@@ -21,6 +24,28 @@ using namespace std;
 map<char, string> characterClasses;
 string ALL_CHARACTERS = "-0-9A-Za-z_+*/=<>()[]{}!.,;:$%\"'#~&\\\\|@^?";
 bool printProgress = false;
+mt19937 rng; //for --choose-randomized, seeded in main
+
+//collects the output and writes it in large blocks (much faster than one printf per line)
+class OutputBuffer {
+	char buf[1 << 20];
+	size_t used = 0;
+public:
+	void write(const char* s, size_t n) {
+		if (unlikely(used + n > sizeof(buf))) {
+			flush();
+			if (n > sizeof(buf)) { fwrite(s, 1, n, stdout); return; }
+		}
+		memcpy(buf + used, s, n);
+		used += n;
+	}
+	void flush() {
+		fwrite(buf, 1, used, stdout);
+		fflush(stdout);
+		used = 0;
+	}
+	~OutputBuffer() { flush(); }
+} output;
 
 enum BlockType {CBT_FIXED, CBT_CHOOSE, CBT_BACKTRACK_START, CBT_BACKTRACK_END, CBT_BACKTRACK};
 struct CharBlock {
@@ -28,13 +53,6 @@ struct CharBlock {
 	BlockType type;
 	string slowData;
 	int backtrack;
-
-	//set when evaluating
-	const char * data;
-	int len;
-	int choosen;
-	int pos;
-
 };
 using BlockString = vector<CharBlock>;
 using BlockStringList = vector<BlockString>;
@@ -102,7 +120,7 @@ vector<string> split(const string& s, char sep) {
 //================Program================
 
 int randUntil(int until){
-	return rand() % until;
+	return (uint64_t(rng()) * until) >> 32; //faster than rng() % until, the bias is negligible for until << 2^32
 }
 
 int hexToInt(const char c){
@@ -269,39 +287,34 @@ int64_t countPossibilities(const BlockString& blocks) {
 
 //takes a simplified like (\[.*\]|.)* and prints all possibilities to choose characters in the character sets
 //(this will generate thousand-millions of equal-length words)
-void printPossibilities(BlockString& blocks, bool randomized, int64_t maxLines, int64_t startTotalPos, int64_t combinedTotalPos){
-	vector<char> word(blocks.size()+1);
-	vector<CharBlock> vars(blocks.size()+1);
-	vector<CharBlock> bts(blocks.size()+1);
-	int actualBlockCount = 0;
-	int actualBackTrackCount = 0;
+void printPossibilities(const BlockString& blocks, bool randomized, int64_t maxLines, int64_t startTotalPos, int64_t combinedTotalPos){
+	struct Choice { const char* chars; int len, pos, chosen; }; //a character set and the character currently chosen from it
+	struct Reference { int pos, source; }; //word[pos] is a copy of word[source]
+	string word(blocks.size()+1, '\n');
+	vector<Choice> choices;
+	vector<Reference> refs;
 	for (int i=0;i<(int)blocks.size();i++){
-		blocks[i].pos = i;
-		switch (blocks[i].type){
+		const CharBlock& b = blocks[i];
+		switch (b.type){
 		case CBT_FIXED: case CBT_CHOOSE:
-			blocks[i].choosen = 0;
-			blocks[i].len = blocks[i].slowData.size();
-			blocks[i].data = blocks[i].slowData.data(); //points into blocks[i], so the copies in vars stay valid as long as blocks is unchanged
-			word[i] = *blocks[i].data;
-			assert(blocks[i].len > 0);
-			if (blocks[i].type == CBT_FIXED) assert(blocks[i].len==1);
-			else vars[actualBlockCount++] = blocks[i];
+			assert(!b.slowData.empty());
+			if (b.type == CBT_FIXED) assert(b.slowData.size()==1);
+			word[i] = b.slowData[0];
+			if (b.type == CBT_CHOOSE) choices.push_back({b.slowData.data(), (int)b.slowData.size(), i, 0});
 			break;
 		case CBT_BACKTRACK:
-			bts[actualBackTrackCount++] = blocks[i];
+			refs.push_back({i, b.backtrack});
 			break;
 		default: assert(false);
 		}
-
 	}
 	//copies the referenced characters and prints the word
 	auto printWord = [&]() {
-		if (unlikely(actualBackTrackCount)) for (int j=0;j<actualBackTrackCount;j++)
-			word[bts[j].pos] = word[bts[j].backtrack];
-		printf("%s\n", word.data());
+		for (const Reference& ref: refs)
+			word[ref.pos] = word[ref.source];
+		output.write(word.data(), word.size());
 	};
-	word[blocks.size()]=0;
-	if (actualBlockCount==0) {
+	if (choices.empty()) {
 		printWord();
 		return;
 	}
@@ -317,15 +330,11 @@ void printPossibilities(BlockString& blocks, bool randomized, int64_t maxLines, 
 	if (!randomized) {
 		int64_t r = 0;
 		if (printProgress) printProgressLine(r, "    ");
+		//count through all choices like an odometer, the first set changes fastest
+		Choice& first = choices[0];
 		while (true) {
-			int i=0;
-			for (;i<actualBlockCount && vars[i].choosen == vars[i].len;  i++) {
-				vars[i].choosen = 0;
-				word[vars[i].pos] = *vars[i].data;
-				vars[i+1].choosen++;
-			}
-			if (likely(i<actualBlockCount)) {
-				word[vars[i].pos] = vars[i].data[vars[i].choosen];
+			for (int k=0; k<first.len; k++) {
+				word[first.pos] = first.chars[k];
 				printWord();
 				r++;
 				if (unlikely(r>=progressNext)) {
@@ -333,22 +342,29 @@ void printPossibilities(BlockString& blocks, bool randomized, int64_t maxLines, 
 						printProgressLine(r, "  ");
 						progressNext = min(totalPos, progressNext + totalPos/10);
 					}
-					if (maxLines > 0 && r>=maxLines) break;
+					if (maxLines > 0 && r>=maxLines) return;
 				}
-			} else break;
-			vars[0].choosen+=1;
-			word[vars[0].pos] = vars[0].data[vars[0].choosen];
+			}
+			//carry to the next sets
+			int i=1;
+			for (; i<(int)choices.size() && ++choices[i].chosen == choices[i].len; i++) {
+				choices[i].chosen = 0;
+				word[choices[i].pos] = choices[i].chars[0];
+			}
+			if (i == (int)choices.size()) break;
+			word[choices[i].pos] = choices[i].chars[choices[i].chosen];
 		}
 	} else {
 		for (int64_t r=0;r<totalPos;r++) {
-			for (int i=0;i<actualBlockCount;i++)
-				word[vars[i].pos] = vars[i].slowData[randUntil(vars[i].len)];
+			for (const Choice& c: choices)
+				word[c.pos] = c.chars[randUntil(c.len)];
 			printWord();
 		}
 	}
 }
 
 void printExpanded(const BlockString& bs, FILE* out = stdout) {
+	output.flush();
 	bool bt = false;
 	for (const CharBlock& cb: bs)
 		if (cb.type == CBT_BACKTRACK)
@@ -513,6 +529,7 @@ int main(int argc, char* argv[])
 	int maxExpandLines = -1, maxLength = 0;
 	bool truncateLonger = false;
 	bool chooseRandomized = false;
+	int seed = chrono::system_clock::now().time_since_epoch().count() & 0x7fffffff; //positive, so it can be passed to --seed
 
 	//character classes and escapes
 	characterClasses = {{'d', "0-9"}, {'w', "0-9a-zA-Z_"}, {'s', " \t\n\r"},
@@ -537,6 +554,7 @@ int main(int argc, char* argv[])
 		else if (arg=="-reduce-to-charsets") expandOnly = true;
 		else if (arg=="-choose-randomized") chooseRandomized = true;
 		else if (arg=="-max-expand-lines") maxExpandLines = toInt(nextArg());
+		else if (arg=="-seed") seed = toInt(nextArg());
 		else if (arg=="-progress") printProgress = true;
 		else if (arg=="-max-length") maxLength = toInt(nextArg());
 		else if (arg=="-max-length-action") {
@@ -567,6 +585,7 @@ int main(int argc, char* argv[])
 			      "  --digits \"character range of \\d\"\n"
 			      "  --reduce-to-charsets\tGenerate a set of regex limited to charsets that match the same strings as the original regex\n"
 			      "  --choose-randomized\tDon't print all possible matches in a systematic way, but choose random ones\n"
+			      "  --seed \"number\"\tRandom seed for --choose-randomized (default: current time)\n"
 			      "  --max-expand-lines \"max matches printed foreach charset regex\"\n"
 			      "  --progress\tPrint progress to stderr\n"
 			      "  --max-length \"characters\"\tMaximal length\n"
@@ -581,6 +600,9 @@ int main(int argc, char* argv[])
 
 
 	//========================Actual RegExp Processing=======================
+	rng.seed(seed);
+	if (printProgress && chooseRandomized) cerr << "Random seed: " << seed << "\n";
+
 	int loopCount = 0;
 	bool failed = false;
 	string cur;
@@ -751,7 +773,9 @@ int main(int argc, char* argv[])
 			curPos = saturatedAdd(curPos, countPossibilities(bs));
 		}
 		assert(lists.size()==1);
+		output.flush();
 	} catch (const exception& err)  {
+		output.flush();
 		cerr << "Error in regex " << loopCount << ": " << err.what() << "\n";
 		failed = true;
 	}
