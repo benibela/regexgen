@@ -6,9 +6,9 @@ Regexgen enumerates all strings matching a given input regular expressions (up t
 Installation/Usage
 -------
 
-You can compile the program with gcc and Qt. On a standard Linux KDE system this is a single call to:
+You can compile the program with g++. On a standard Linux system, this is a single call to:
 
-    g++ regexgen.cpp -o regexgen -I/usr/include/qt4/QtCore -I/usr/include/qt4/ -lQtCore
+    g++ -O2 regexgen.cpp -o regexgen
 
 My homepage also provides a [linux 64 binary](http://www.benibela.de/tools_en.html#regexgen).
 
